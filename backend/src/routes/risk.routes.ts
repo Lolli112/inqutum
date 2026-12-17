@@ -1,51 +1,85 @@
-/**
- * Safe counterparty risk summaries (#191). Mount under `/api`.
- *
- *   GET /risk/counterparty/:subjectId
- *
- * Only the non-threshold-bearing summary is returned: level, label, guidance
- * and whether manual review is required. Scores, factor weights, raw signals
- * and the override reason stay on the maintainer-only ops surface.
- */
-import { Router, type NextFunction, type Request, type Response } from 'express';
-import { authenticate } from '../middleware/access-control';
-import { ANONYMOUS_ACTOR } from '../auth/actor';
-import {
-  CounterpartyRiskError,
-  counterpartyRiskService,
-  type CounterpartyRiskService,
-} from '../risk/counterparty-risk';
+import { Request, Response, Router } from 'express';
+import { stellarPublicKeySchema } from '../utils/validation';
 import { sendFailure, sendSuccess } from '../types/api';
+import type { InvoiceStorage } from '../storage/invoice-storage';
+import { scoreInvoiceRisk, type RiskAssessment, type RiskScoringOptions } from '../ops/risk-scoring';
 
 export interface RiskRouterOptions {
-  /** Overridable for tests; defaults to the process-wide scorer. */
-  service?: CounterpartyRiskService;
+  storage: Pick<InvoiceStorage, 'getInvoiceById'>;
+  now?: () => Date;
 }
 
-export function createRiskRouter(options: RiskRouterOptions = {}): Router {
+/**
+ * Scores one invoice for its seller. Returns `null` when the invoice does not
+ * exist or belongs to another wallet. Both cases look the same to the caller,
+ * so invoice ids cannot be probed.
+ *
+ * Errors from storage are not caught here; the route turns them into a 500.
+ */
+export async function loadInvoiceRisk(
+  storage: Pick<InvoiceStorage, 'getInvoiceById'>,
+  recipient: string,
+  invoiceId: string,
+  options: RiskScoringOptions = {},
+): Promise<RiskAssessment | null> {
+  const invoice = await storage.getInvoiceById(invoiceId);
+  if (!invoice || invoice.sellerPublicKey !== recipient) return null;
+  return scoreInvoiceRisk(invoice, options);
+}
+
+function recipientOf(req: Request, res: Response): string | null {
+  const raw = req.query.recipient ?? req.body?.recipient;
+  const parsed = stellarPublicKeySchema.safeParse(raw);
+  if (!parsed.success) {
+    sendFailure(res, 400, 'recipient must be a valid Stellar public key', {
+      code: 'RECIPIENT_REQUIRED',
+      correlationId: req.correlationId,
+    });
+    return null;
+  }
+  return parsed.data;
+}
+
+/**
+ * Risk routes. Mount under `/api`.
+ *
+ *   GET /risk/invoices/:id?recipient=&rejections=
+ *
+ * `rejections` is optional and counts rejected payments the caller already
+ * knows about. Scoring is advisory and does not change invoice state.
+ */
+export function createRiskRouter(options: RiskRouterOptions): Router {
   const router = Router();
-  const service = options.service ?? counterpartyRiskService;
+  const now = options.now ?? (() => new Date());
 
-  router.use('/risk', authenticate());
-
-  router.get('/risk/counterparty/:subjectId', (req: Request, res: Response, next: NextFunction) => {
-    const actor = req.actor ?? ANONYMOUS_ACTOR;
-    if (actor.role === 'anonymous') {
-      res.setHeader('WWW-Authenticate', 'Bearer');
-      return sendFailure(res, 401, 'Authentication required', { code: 'UNAUTHENTICATED' });
-    }
+  router.get('/risk/invoices/:id', async (req, res, next) => {
     try {
-      const summary = service.publicSummary(req.params.subjectId);
-      sendSuccess(res, 200, summary);
-    } catch (err) {
-      if (err instanceof CounterpartyRiskError) {
-        return sendFailure(res, err.httpStatus, err.message, { code: err.code });
+      const recipient = recipientOf(req, res);
+      if (!recipient) return;
+
+      const rejectionCount = req.query.rejections === undefined ? 0 : Number(req.query.rejections);
+      if (!Number.isInteger(rejectionCount) || rejectionCount < 0) {
+        return sendFailure(res, 400, 'rejections must be a non-negative integer', {
+          code: 'INVALID_REJECTIONS',
+          correlationId: req.correlationId,
+        });
       }
-      next(err);
+
+      const assessment = await loadInvoiceRisk(options.storage, recipient, req.params.id, {
+        now: now(),
+        rejectionCount,
+      });
+      if (!assessment) {
+        return sendFailure(res, 404, 'Invoice not found', {
+          code: 'INVOICE_NOT_FOUND',
+          correlationId: req.correlationId,
+        });
+      }
+      sendSuccess(res, 200, assessment);
+    } catch (error) {
+      next(error);
     }
   });
 
   return router;
 }
-
-export default createRiskRouter;
